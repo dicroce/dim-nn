@@ -13,7 +13,7 @@
 // A: Probably not. If I ever learn enough about them I would like to implement a convolutional layer.
 //
 // Q: What is implemented?
-// A: relu, leaky-relu, softmax, dense networks, adam & regular gradient descent.
+// A: relu, leaky-relu, softmax, dense, convolutional and max pooling layers, adam & regular gradient descent.
 //
 // Q: Is it fast?
 // A: No. But it does use std::inner_product() which is something I always wanted to do since I found out it existed.
@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <stdexcept>
 #include <unordered_map>
 #include "iris.h"
 
@@ -163,18 +164,21 @@ public:
     activation_function<T> _activation_func;
     std::vector<T> _inputs; // Store inputs for use in backward pass
 
-    layer(size_t num_neurons, size_t inputs_per_neuron, activation_function<T> activation = activation_functions<T>::relu) :
+    // Every row of weights has weights_per_row weights followed by a bias. In a dense layer there is one
+    // row per output. In a convolutional layer many outputs share a row, so there are fewer rows.
+    // fan_out is the number of outputs each input affects, it is used to pick the initial weights.
+    layer(size_t num_outputs, size_t num_weight_rows, size_t weights_per_row, size_t fan_out, activation_function<T> activation) :
         _activation_func(activation)
     {
-        _neurons.resize(num_neurons);
-        _unactivated_neurons.resize(num_neurons);
-        _errors.resize(num_neurons);
-        _weights.resize(num_neurons);
+        _neurons.resize(num_outputs);
+        _unactivated_neurons.resize(num_outputs);
+        _errors.resize(num_outputs);
+        _weights.resize(num_weight_rows);
 
         for (auto& w : _weights)
         {
-            w.resize(inputs_per_neuron + 1); // +1 for bias
-            initialize_weights(w, inputs_per_neuron, num_neurons);
+            w.resize(weights_per_row + 1); // +1 for bias
+            initialize_weights(w, weights_per_row, fan_out);
         }
 
         _weight_gradients = _weights; // Only for the shape, the values are replaced during training
@@ -279,7 +283,7 @@ template<typename T>
 class dense_layer : public layer<T> {
 public:
     dense_layer(size_t num_neurons, size_t inputs_per_neuron, activation_function<T> activation = activation_functions<T>::relu) :
-        layer<T>(num_neurons, inputs_per_neuron, activation)
+        layer<T>(num_neurons, num_neurons, inputs_per_neuron, num_neurons, activation)
     {
     }
 
@@ -320,6 +324,412 @@ public:
             this->_weight_gradients[i].back() = this->_errors[i]; // Bias, its input is always 1
         }
     }
+};
+
+// A convolutional layer.
+//
+// THE IDEA
+//
+// In a dense layer every neuron looks at every input, and every neuron has its own weights. For images
+// that is wasteful: a neuron that learns to spot an edge in the top left corner knows nothing about
+// edges anywhere else. A convolutional layer changes two things:
+//
+//   1. Each neuron only looks at a small patch of the image (3x3 pixels, say).
+//   2. Neurons looking at different patches share the same weights.
+//
+// The shared set of weights is called a filter. You can picture one filter sliding over the image,
+// asking "is my pattern here?" at every position. The answers form a new image, called a feature map,
+// that is bright wherever the pattern was found.
+//
+// AN EXAMPLE
+//
+// A 2x2 filter sliding over a 3x3 image has 4 positions, so it makes a 2x2 feature map:
+//
+//      image         filter       feature map
+//
+//     1  2  3         1  0           6   8
+//     4  5  6         0  1          12  14
+//     7  8  9
+//
+//     top left:      1*1 + 2*0 + 4*0 + 5*1 =  6
+//     top right:     2*1 + 3*0 + 5*0 + 6*1 =  8
+//     bottom left:   4*1 + 5*0 + 7*0 + 8*1 = 12
+//     bottom right:  5*1 + 6*0 + 8*0 + 9*1 = 14
+//
+// (Then, just like in a dense layer, the bias is added and the activation function is applied.)
+//
+// CHANNELS
+//
+// A color image is really 3 images: red, green and blue. These are called channels. A filter looks at
+// the same patch in all channels at once, so a "3x3" filter on a color image really has 3*3*3 = 27
+// weights, plus one bias. It still produces a single number at each position.
+//
+// One filter finds one pattern, so a layer has several. Each filter makes its own feature map, and
+// those maps are the channels of this layer's output. With 16 filters the next layer sees a 16 channel
+// image, and its filters look for patterns in the patterns.
+//
+// PADDING
+//
+// In the example the output is smaller than the input, because the filter can't hang over the edge.
+// Padding pretends there is a border of zeros around the image so that it can. With a 3x3 filter, a
+// padding of 1 makes the output the same size as the input.
+//
+// MEMORY LAYOUT
+//
+// Images are stored in flat vectors: all of channel 0, then all of channel 1, and so on. Within a
+// channel the pixels go row by row. CIFAR-10 files already store their images this way. The output uses
+// the same layout, so it can feed another conv_layer, or a dense_layer, directly.
+//
+// _weights has one row per filter. Each row has the same layout as a tiny image, with the bias at the end.
+template<typename T>
+class conv_layer : public layer<T> {
+public:
+    // For example, 16 filters of 3x3 on a 32x32 color image, keeping the size at 32x32:
+    //
+    //     conv_layer<float>(3, 32, 32, 16, 3, 1, activation_functions<float>::leaky_relu)
+    //
+    // That has 16 * (3*3*3 + 1) = 448 weights. A dense layer with as many inputs (3072) and outputs
+    // (16384) would have over 50 million.
+    conv_layer(size_t input_channels, size_t input_height, size_t input_width,
+               size_t num_filters, size_t filter_size, size_t padding = 0,
+               activation_function<T> activation = activation_functions<T>::relu) :
+        layer<T>(num_filters * output_size(input_height, filter_size, padding) * output_size(input_width, filter_size, padding),
+                 num_filters,                                // One row of weights per filter, NOT per output
+                 input_channels * filter_size * filter_size, // How many inputs each output looks at
+                 num_filters * filter_size * filter_size,    // How many outputs each input affects (ignoring the edges)
+                 activation),
+        _input_channels(input_channels),
+        _input_height(input_height),
+        _input_width(input_width),
+        _num_filters(num_filters),
+        _filter_size(filter_size),
+        _padding(padding),
+        _output_height(output_size(input_height, filter_size, padding)),
+        _output_width(output_size(input_width, filter_size, padding))
+    {
+    }
+
+    // The shape of the output, which is what the next layer needs to know about its input.
+    // The number of output channels is the number of filters.
+    size_t output_height() const {return _output_height;}
+    size_t output_width() const {return _output_width;}
+
+    // FORWARD: calculate the outputs.
+    //
+    // Each output is the sum of (weight * input) over its patch, plus the bias.
+    void forward(const std::vector<T>& inputs) override
+    {
+        if (inputs.size() != _input_channels * _input_height * _input_width)
+            throw std::runtime_error("conv_layer got an input of the wrong size.");
+
+        this->_inputs = inputs; // Needed later by calculate_weight_gradients()
+
+        // Start every output at its filter's bias. All outputs in a feature map share the same one.
+        size_t outputs_per_filter = _output_height * _output_width;
+        for (size_t output = 0; output < this->_neurons.size(); ++output)
+            this->_unactivated_neurons[output] = this->_weights[output / outputs_per_filter].back();
+
+        // Then add up weight * input over all connections.
+        for_each_connection([&](size_t output, size_t filter, size_t weight, size_t input) {
+            this->_unactivated_neurons[output] += this->_weights[filter][weight] * inputs[input];
+        });
+
+        this->_neurons = this->_unactivated_neurons;
+        this->_activation_func.activation(this->_neurons);
+    }
+
+    // BACKWARD, PART 1: work out how much each output, and then each input, affected the loss.
+    //
+    // output_gradient says how the loss changes when one of our outputs changes. The activation
+    // function's derivative takes that back to before the activation, which gives us _errors.
+    //
+    // Now for the inputs. An input reaches the loss through every output whose patch it was in, and
+    // each of those connections carries (error * weight) back to it. So we add those up. Note that this
+    // is the forward pass with the direction reversed: there inputs were spread over the outputs using
+    // the weights, here errors are spread over the inputs using the same weights.
+    std::vector<T> calculate_errors(const std::vector<T>& output_gradient) override
+    {
+        this->_errors = output_gradient;
+        this->_activation_func.derivative(this->_unactivated_neurons, this->_neurons, this->_errors);
+
+        std::vector<T> input_gradient(this->_inputs.size(), T(0));
+        for_each_connection([&](size_t output, size_t filter, size_t weight, size_t input) {
+            input_gradient[input] += this->_errors[output] * this->_weights[filter][weight];
+        });
+        return input_gradient;
+    }
+
+    // BACKWARD, PART 2: work out how much each weight affected the loss.
+    //
+    // In a dense layer a weight is used once, so its gradient is simply (error * input). Here the same
+    // weight is used at every position of the filter. Changing it changes all of those outputs, so its
+    // gradient is the SUM of (error * input) over all the places it was used.
+    //
+    // That sum is the whole cost of sharing weights, and it is also why sharing works so well: every
+    // position in the image helps to teach the same filter.
+    void calculate_weight_gradients() override
+    {
+        // We are about to add things up, so clear what is left from the previous training step.
+        for (auto& row : this->_weight_gradients)
+            std::fill(row.begin(), row.end(), T(0));
+
+        for_each_connection([&](size_t output, size_t filter, size_t weight, size_t input) {
+            this->_weight_gradients[filter][weight] += this->_errors[output] * this->_inputs[input];
+        });
+
+        // The bias is shared as well, so it is also a sum. Its input is always 1.
+        size_t outputs_per_filter = _output_height * _output_width;
+        for (size_t output = 0; output < this->_errors.size(); ++output)
+            this->_weight_gradients[output / outputs_per_filter].back() += this->_errors[output];
+    }
+
+private:
+    // A connection is one input feeding one output through one weight. This visits all of them, calling
+    //
+    //     visit(output, filter, weight, input)
+    //
+    // where output is an index into _neurons (and _errors), input is an index into _inputs, and
+    // _weights[filter][weight] is the weight between them.
+    //
+    // This is the heart of the layer. Forward and both backward steps need exactly the same connections,
+    // and only differ in what they do with them:
+    //
+    //     forward:           output          += weight * input
+    //     input gradient:    input gradient  += error  * weight
+    //     weight gradient:   weight gradient += error  * input
+    //
+    // A dense layer does the same three things. It just has a connection from every input to every
+    // output, and a separate weight for each one.
+    template<typename F>
+    void for_each_connection(F visit) const
+    {
+        // Pick an output: a filter, and a position for it on the image...
+        for (size_t filter = 0; filter < _num_filters; ++filter)
+        for (size_t out_y = 0; out_y < _output_height; ++out_y)
+        for (size_t out_x = 0; out_x < _output_width; ++out_x)
+        {
+            size_t output = (filter * _output_height + out_y) * _output_width + out_x;
+
+            // ...then go over the patch of the image that is under the filter.
+            for (size_t channel = 0; channel < _input_channels; ++channel)
+            for (size_t filter_y = 0; filter_y < _filter_size; ++filter_y)
+            for (size_t filter_x = 0; filter_x < _filter_size; ++filter_x)
+            {
+                // The position in the padded image, where the real image starts at (_padding, _padding).
+                size_t padded_y = out_y + filter_y;
+                size_t padded_x = out_x + filter_x;
+
+                // Skip the padding. Those inputs are 0, so they add nothing to the output. There is also
+                // no real input there to send a gradient to, and error * 0 adds nothing to the weight.
+                if (padded_y < _padding || padded_y >= _padding + _input_height ||
+                    padded_x < _padding || padded_x >= _padding + _input_width)
+                    continue;
+
+                size_t in_y = padded_y - _padding;
+                size_t in_x = padded_x - _padding;
+
+                // See MEMORY LAYOUT above. Both of these are "channel, then row, then column".
+                size_t input = (channel * _input_height + in_y) * _input_width + in_x;
+                size_t weight = (channel * _filter_size + filter_y) * _filter_size + filter_x;
+
+                visit(output, filter, weight, input);
+            }
+        }
+    }
+
+    // How many positions a filter has along one side of the image. An image of 5 with a filter of 3:
+    //
+    //     [x x x] . .
+    //      . [x x x] .        5 - 3 + 1 = 3 positions
+    //      . . [x x x]
+    //
+    // Padding adds to both ends, so it makes the image 2 * padding larger.
+    static size_t output_size(size_t input_size, size_t filter_size, size_t padding)
+    {
+        size_t padded_size = input_size + 2 * padding;
+        if (filter_size == 0 || filter_size > padded_size)
+            throw std::runtime_error("The filter of a conv_layer has to fit in its (padded) input.");
+        return padded_size - filter_size + 1;
+    }
+
+    size_t _input_channels;
+    size_t _input_height;
+    size_t _input_width;
+    size_t _num_filters;
+    size_t _filter_size;
+    size_t _padding;
+    size_t _output_height;
+    size_t _output_width;
+};
+
+// A max pooling layer.
+//
+// THE IDEA
+//
+// A pooling layer shrinks an image. It cuts the image into small blocks, usually 2x2, and keeps only the
+// largest number in each block. The rest are thrown away.
+//
+// That sounds destructive, but think about what the numbers mean. After a convolutional layer, each one
+// says how strongly a filter's pattern was found at that position. So the largest number in a block
+// answers the question "was the pattern found anywhere around here?" We keep that answer, and only lose
+// exactly where in the block it was. That helps in three ways:
+//
+//   1. There is less to calculate. Halving the width and height leaves a quarter of the numbers, so a
+//      dense_layer that comes next needs about a quarter of the weights.
+//   2. The next filters see more. A 3x3 filter after 2x2 pooling covers a 6x6 area of the image before
+//      it. That is how later layers can find bigger things: edges, then corners, then wheels...
+//   3. Small shifts matter less. If a pattern moves by a pixel but stays in the same block, the output
+//      is the same.
+//
+// AN EXAMPLE
+//
+// Pooling a 4x4 image with 2x2 blocks makes a 2x2 image:
+//
+//        image              output
+//
+//     1  3 | 2  0
+//     5  4 | 1  1           5  2
+//     -----+-----           7  9
+//     0  7 | 9  8
+//     2  6 | 3  4
+//
+// Unlike the patches of a convolutional layer, the blocks don't overlap.
+//
+// CHANNELS
+//
+// Every channel is pooled on its own, so 16 channels go in and 16 come out. (A convolutional filter
+// does mix the channels.) The memory layout is the same as in conv_layer.
+//
+// WHAT IT LEARNS
+//
+// Nothing! There are no weights, because "take the largest" has nothing to adjust. But it still has a job
+// in the backward pass: the layers before it can only learn if it passes the gradient on to them.
+template<typename T>
+class max_pool_layer : public layer<T> {
+public:
+    // The input is described by the first three. For example, to pool the output of a conv_layer called
+    // conv that has 16 filters:
+    //
+    //     max_pool_layer<float>(16, conv.output_height(), conv.output_width())
+    //
+    // If the input can't be divided evenly into blocks, the rows and columns left over at the bottom and
+    // right are ignored. A 5x5 image pooled with 2x2 blocks gives a 2x2 output.
+    max_pool_layer(size_t channels, size_t input_height, size_t input_width, size_t pool_size = 2) :
+        layer<T>(channels * output_size(input_height, pool_size) * output_size(input_width, pool_size),
+                 0, 0, 0,                        // No weights
+                 activation_functions<T>::relu), // Never used, but every layer has one
+        _channels(channels),
+        _input_height(input_height),
+        _input_width(input_width),
+        _pool_size(pool_size),
+        _output_height(output_size(input_height, pool_size)),
+        _output_width(output_size(input_width, pool_size)),
+        _winners(this->_neurons.size())
+    {
+    }
+
+    // The shape of the output, which is what the next layer needs to know about its input.
+    // The number of channels stays the same.
+    size_t output_height() const {return _output_height;}
+    size_t output_width() const {return _output_width;}
+
+    // FORWARD: find the largest input in each block.
+    //
+    // We also write down WHERE we found it, in _winners. The output doesn't need that, but the backward
+    // pass does.
+    void forward(const std::vector<T>& inputs) override
+    {
+        if (inputs.size() != _channels * _input_height * _input_width)
+            throw std::runtime_error("max_pool_layer got an input of the wrong size.");
+
+        this->_inputs = inputs;
+
+        // Every output has its own block, so go over the outputs...
+        for (size_t channel = 0; channel < _channels; ++channel)
+        for (size_t out_y = 0; out_y < _output_height; ++out_y)
+        for (size_t out_x = 0; out_x < _output_width; ++out_x)
+        {
+            // ...and find the top left corner of the block. Here is the difference with a convolutional
+            // layer: when out_x goes up by 1 the block moves by its whole size, not by 1 pixel.
+            size_t block_y = out_y * _pool_size;
+            size_t block_x = out_x * _pool_size;
+
+            // Look for the largest input, starting with the one in the top left corner as the best so far.
+            size_t winner = input_index(channel, block_y, block_x);
+            for (size_t y = 0; y < _pool_size; ++y)
+            for (size_t x = 0; x < _pool_size; ++x)
+            {
+                size_t candidate = input_index(channel, block_y + y, block_x + x);
+                if (inputs[candidate] > inputs[winner])
+                    winner = candidate;
+            }
+
+            size_t output = (channel * _output_height + out_y) * _output_width + out_x;
+            this->_neurons[output] = inputs[winner];
+            _winners[output] = winner;
+        }
+    }
+
+    // BACKWARD: pass the gradient on to the inputs that won.
+    //
+    // As always the question is: if I nudge this input a little, what happens to the loss?
+    //
+    //   - The winner of a block IS the output. Nudge it and the output moves by the same amount, so it
+    //     gets the output's gradient, unchanged.
+    //   - The others were thrown away. Nudge one a little and it still isn't the largest, so the output
+    //     doesn't change and neither does the loss. Their gradient is 0.
+    //
+    // With the example above, and made up gradients for the 4 outputs:
+    //
+    //     output gradient        input gradient
+    //
+    //                             0    0  | 0.2   0
+    //       0.1   0.2            0.1   0  |  0    0
+    //       0.3   0.4            ---------+---------
+    //                             0   0.3 | 0.4   0
+    //                             0    0  |  0    0
+    //
+    // So the layer before this one is only corrected for the values that made it through. That is fair,
+    // because the others had no influence on the answer this time. With another image, other positions
+    // win and get their turn.
+    std::vector<T> calculate_errors(const std::vector<T>& output_gradient) override
+    {
+        // There is no activation function, so there is no derivative to apply here.
+        this->_errors = output_gradient;
+
+        std::vector<T> input_gradient(this->_inputs.size(), T(0)); // Everyone starts as a loser
+        for (size_t output = 0; output < _winners.size(); ++output)
+            input_gradient[_winners[output]] = this->_errors[output];
+        return input_gradient;
+    }
+
+    // No weights, so there is nothing to do. The optimizers skip this layer for the same reason.
+    void calculate_weight_gradients() override
+    {
+    }
+
+private:
+    // The position in the flat input vector: channel, then row, then column.
+    size_t input_index(size_t channel, size_t y, size_t x) const
+    {
+        return (channel * _input_height + y) * _input_width + x;
+    }
+
+    // How many whole blocks fit along one side of the image. Integer division drops the leftovers.
+    static size_t output_size(size_t input_size, size_t pool_size)
+    {
+        if (pool_size == 0 || pool_size > input_size)
+            throw std::runtime_error("The blocks of a max_pool_layer have to fit in its input.");
+        return input_size / pool_size;
+    }
+
+    size_t _channels;
+    size_t _input_height;
+    size_t _input_width;
+    size_t _pool_size;
+    size_t _output_height;
+    size_t _output_width;
+    std::vector<size_t> _winners; // For each output, the index of the input it came from
 };
 
 template<typename T = float>
@@ -413,25 +823,74 @@ private:
     std::unique_ptr<optimizer<T>> _optimizer;
 };
 
-// Checks backpropagation for one combination of activations and loss. Returns true if the gradients are right.
-bool check_network(const char* name, activation_function<double> hidden, activation_function<double> output, loss_function<double> loss)
+// Checks backpropagation for a network with 3 outputs. Returns true if the gradients are right.
+bool check_network(const char* name, neural_network<double>& nn, const std::vector<double>& inputs)
 {
-    neural_network<double> nn(0.01f, loss);
-    nn.add_layer(std::make_shared<dense_layer<double>>(10, 4, hidden));
-    nn.add_layer(std::make_shared<dense_layer<double>>(10, 10, hidden));
-    nn.add_layer(std::make_shared<dense_layer<double>>(3, 10, output));
-
     double worst = 0;
     for (size_t species = 0; species < 3; ++species)
     {
         std::vector<double> targets(3, 0.0);
         targets[species] = 1.0;
-        worst = std::max(worst, nn.check_gradients({0.2, 0.6, 0.4, 0.9}, targets));
+        worst = std::max(worst, nn.check_gradients(inputs, targets));
     }
 
     bool passed = worst < 1e-5;
     printf("%s: %s, worst relative error: %g\n", passed ? "passed" : "FAILED", name, worst);
     return passed;
+}
+
+bool check_dense_network(const char* name, activation_function<double> hidden, activation_function<double> output, loss_function<double> loss)
+{
+    neural_network<double> nn(0.01f, loss);
+    nn.add_layer(std::make_shared<dense_layer<double>>(10, 4, hidden));
+    nn.add_layer(std::make_shared<dense_layer<double>>(10, 10, hidden));
+    nn.add_layer(std::make_shared<dense_layer<double>>(3, 10, output));
+    return check_network(name, nn, {0.2, 0.6, 0.4, 0.9});
+}
+
+// Two convolutional layers, one with padding and one without, on a small 2 channel image. The image isn't
+// square, so that mixing up the width and height somewhere would be noticed.
+bool check_conv_network(const char* name, activation_function<double> hidden)
+{
+    auto conv1 = std::make_shared<conv_layer<double>>(2, 5, 4, 3, 3, 1, hidden);
+    auto conv2 = std::make_shared<conv_layer<double>>(3, conv1->output_height(), conv1->output_width(), 2, 3, 0, hidden);
+    auto output = std::make_shared<dense_layer<double>>(3, conv2->_neurons.size(), activation_functions<double>::softmax);
+
+    neural_network<double> nn(0.01f, loss_functions<double>::cross_entropy);
+    nn.add_layer(conv1);
+    nn.add_layer(conv2);
+    nn.add_layer(output);
+
+    std::vector<double> image(2 * 5 * 4);
+    for (size_t i = 0; i < image.size(); ++i)
+        image[i] = std::sin(double(i + 1)); // Any values will do, as long as they are all different
+
+    return check_network(name, nn, image);
+}
+
+// Max pooling between two convolutional layers. It has no weights to check itself, but the weights of the
+// first layer only get the right gradients if the pooling layer passes them back correctly. The 7x4 image
+// has a row left over after pooling, to check that as well.
+bool check_pool_network(const char* name, activation_function<double> hidden)
+{
+    auto conv1 = std::make_shared<conv_layer<double>>(2, 7, 4, 3, 3, 1, hidden);
+    auto pool = std::make_shared<max_pool_layer<double>>(3, conv1->output_height(), conv1->output_width());
+    // Plenty of filters, because with only a few relu can output nothing but zeros. Then no gradient would get
+    // through to the pooling layer and the check would pass without testing it.
+    auto conv2 = std::make_shared<conv_layer<double>>(3, pool->output_height(), pool->output_width(), 8, 2, 0, hidden);
+    auto output = std::make_shared<dense_layer<double>>(3, conv2->_neurons.size(), activation_functions<double>::softmax);
+
+    neural_network<double> nn(0.01f, loss_functions<double>::cross_entropy);
+    nn.add_layer(conv1);
+    nn.add_layer(pool);
+    nn.add_layer(conv2);
+    nn.add_layer(output);
+
+    std::vector<double> image(2 * 7 * 4);
+    for (size_t i = 0; i < image.size(); ++i)
+        image[i] = std::sin(double(i + 1));
+
+    return check_network(name, nn, image);
 }
 
 bool run_gradient_check()
@@ -440,11 +899,15 @@ bool run_gradient_check()
     using loss = loss_functions<double>;
 
     bool passed = true;
-    passed &= check_network("leaky_relu, softmax, cross_entropy", act::leaky_relu, act::softmax, loss::cross_entropy);
-    passed &= check_network("relu, softmax, cross_entropy", act::relu, act::softmax, loss::cross_entropy);
-    passed &= check_network("relu, relu, mse", act::relu, act::relu, loss::mse);
-    passed &= check_network("leaky_relu, leaky_relu, mse", act::leaky_relu, act::leaky_relu, loss::mse);
-    passed &= check_network("leaky_relu, softmax, mse", act::leaky_relu, act::softmax, loss::mse);
+    passed &= check_dense_network("leaky_relu, softmax, cross_entropy", act::leaky_relu, act::softmax, loss::cross_entropy);
+    passed &= check_dense_network("relu, softmax, cross_entropy", act::relu, act::softmax, loss::cross_entropy);
+    passed &= check_dense_network("relu, relu, mse", act::relu, act::relu, loss::mse);
+    passed &= check_dense_network("leaky_relu, leaky_relu, mse", act::leaky_relu, act::leaky_relu, loss::mse);
+    passed &= check_dense_network("leaky_relu, softmax, mse", act::leaky_relu, act::softmax, loss::mse);
+    passed &= check_conv_network("conv with leaky_relu, softmax, cross_entropy", act::leaky_relu);
+    passed &= check_conv_network("conv with relu, softmax, cross_entropy", act::relu);
+    passed &= check_pool_network("conv and max pooling with leaky_relu, softmax, cross_entropy", act::leaky_relu);
+    passed &= check_pool_network("conv and max pooling with relu, softmax, cross_entropy", act::relu);
     return passed;
 }
 
