@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <chrono>
+#include <execution>
 #include <string>
 #include "iris.h"
 #include "cifar10.h"
@@ -200,6 +201,9 @@ public:
 
     virtual ~layer() = default;
 
+    // Makes a copy of the layer, whatever type it really is.
+    virtual std::shared_ptr<layer<T>> clone() const = 0;
+
     virtual void forward(const std::vector<T>& inputs) = 0;
 
     // Takes the gradient of the loss with respect to this layer's outputs and stores the
@@ -289,6 +293,8 @@ public:
         layer<T>(num_neurons, num_neurons, inputs_per_neuron, num_neurons, activation)
     {
     }
+
+    std::shared_ptr<layer<T>> clone() const override {return std::make_shared<dense_layer<T>>(*this);}
 
     void forward(const std::vector<T>& inputs) override
     {
@@ -411,6 +417,8 @@ public:
         _output_width(output_size(input_width, filter_size, padding))
     {
     }
+
+    std::shared_ptr<layer<T>> clone() const override {return std::make_shared<conv_layer<T>>(*this);}
 
     // The shape of the output, which is what the next layer needs to know about its input.
     // The number of output channels is the number of filters.
@@ -631,6 +639,8 @@ public:
     {
     }
 
+    std::shared_ptr<layer<T>> clone() const override {return std::make_shared<max_pool_layer<T>>(*this);}
+
     // The shape of the output, which is what the next layer needs to know about its input.
     // The number of channels stays the same.
     size_t output_height() const {return _output_height;}
@@ -735,6 +745,14 @@ private:
     std::vector<size_t> _winners; // For each output, the index of the input it came from
 };
 
+// Something to learn from: an input, and the output we would like the network to give for it.
+template<typename T>
+struct training_example
+{
+    std::vector<T> inputs;
+    std::vector<T> targets;
+};
+
 template<typename T = float>
 class neural_network {
 public:
@@ -749,26 +767,92 @@ public:
 
     std::vector<T> forward(const std::vector<T>& inputs)
     {
-        std::vector<T> layer_input = inputs;
-        for (auto& layer : _layers)
-        {
-            layer->forward(layer_input);
-            layer_input = layer->_neurons; // Output of current layer is input to next
-        }
-        return layer_input; // Output of last layer
+        return forward(_layers, inputs);
     }
 
-    T compute_loss(const std::vector<T>& outputs, const std::vector<T>& targets)
+    // Does the same as forward(), but works on a copy of the layers. The network itself doesn't change, so
+    // this can safely be called from several threads at once.
+    std::vector<T> predict(const std::vector<T>& inputs) const
+    {
+        return forward(clone_layers(), inputs);
+    }
+
+    T compute_loss(const std::vector<T>& outputs, const std::vector<T>& targets) const
     {
         return _loss_function.compute_loss(outputs, targets);
     }
 
     void backpropagate(const std::vector<T>& inputs, const std::vector<T>& targets)
     {
-        calculate_gradients(targets);
+        calculate_gradients(_layers, targets);
 
         // Update weights using the optimizer
         _optimizer->update_weights(_layers, _learning_rate);
+    }
+
+    // Trains on a mini-batch: all training_examples from first up to last. Returns their average loss.
+    //
+    // WHY BATCHES?
+    //
+    // backpropagate() changes the weights after every single example. That works, but one example is a poor
+    // guide. After a photo of a red car every weight moves a little towards "red things are cars", and the
+    // next photo has to undo it. Here we ask every example in the batch how it would like the weights to
+    // change, and take one step in the average direction. The quirks of single examples mostly cancel out,
+    // and what they have in common remains.
+    //
+    // It is also a chance to go faster. Within a batch the weights don't change, so no example has to wait
+    // for another one, and they can all be done at the same time.
+    //
+    // HOW THE THREADS WORK
+    //
+    // There are none to be seen! std::transform calls a function on every element of a range and stores the
+    // results. Since C++17 you can pass it std::execution::par, which means "the calls don't depend on each
+    // other, so feel free to do them in parallel". The standard library takes care of the threads.
+    //
+    // It is up to us that the calls really are independent. A layer remembers things between forward and
+    // backward (_inputs, _neurons, _errors), so two threads can't share one. That is why every example gets
+    // its own copy of the layers. Copying sounds slow, but it is little work compared to the training.
+    //
+    // (std::transform_reduce could do both steps below at once. In fact it is the parallel version of
+    // std::inner_product. But it may add things up in any order, and with floating point numbers the order
+    // changes the rounding. Then every run would give slightly different results.)
+    template<typename Iterator>
+    T train_batch(Iterator first, Iterator last)
+    {
+        // Step 1, in parallel: calculate the gradients for every example.
+        std::vector<example_result> results(std::distance(first, last));
+        if (results.empty())
+            return T(0);
+
+        auto process = [this](const training_example<T>& example) {return process_example(example);};
+#ifdef __cpp_lib_execution
+        std::transform(std::execution::par, first, last, results.begin(), process);
+#else
+        std::transform(first, last, results.begin(), process); // This standard library has no parallel version
+#endif
+
+        // Step 2: average them. The optimizer can't tell the result from the gradients of a single example.
+        T total_loss = 0;
+        for (const auto& result : results)
+            total_loss += result.loss;
+
+        for (size_t l = 0; l < _layers.size(); ++l)
+        {
+            auto& average = _layers[l]->_weight_gradients;
+            for (size_t i = 0; i < average.size(); ++i)
+            {
+                std::fill(average[i].begin(), average[i].end(), T(0));
+                for (const auto& result : results)
+                    std::transform(average[i].begin(), average[i].end(), result.gradients[l][i].begin(), average[i].begin(), std::plus<T>());
+                for (auto& gradient : average[i])
+                    gradient /= results.size();
+            }
+        }
+
+        // Step 3: one step for the whole batch.
+        _optimizer->update_weights(_layers, _learning_rate);
+
+        return total_loss / results.size();
     }
 
     // Compares the gradients from backpropagation with gradients measured by nudging each weight and
@@ -777,7 +861,7 @@ public:
     T check_gradients(const std::vector<T>& inputs, const std::vector<T>& targets, T nudge = T(1e-6))
     {
         forward(inputs);
-        calculate_gradients(targets);
+        calculate_gradients(_layers, targets);
 
         T worst = 0;
         for (auto& layer : _layers)
@@ -809,14 +893,57 @@ public:
     }
 
 private:
-    void calculate_gradients(const std::vector<T>& targets)
+    using layer_list = std::vector<std::shared_ptr<layer<T>>>;
+
+    // What train_batch() needs to know about one example
+    struct example_result
+    {
+        T loss = 0;
+        std::vector<std::vector<std::vector<T>>> gradients; // The _weight_gradients of every layer
+    };
+
+    // Runs on several threads at once, so it must not change the network. The const makes sure of that.
+    example_result process_example(const training_example<T>& example) const
+    {
+        layer_list layers = clone_layers();
+
+        example_result result;
+        result.loss = compute_loss(forward(layers, example.inputs), example.targets);
+
+        calculate_gradients(layers, example.targets);
+        for (auto& layer : layers)
+            result.gradients.push_back(std::move(layer->_weight_gradients));
+
+        return result;
+    }
+
+    layer_list clone_layers() const
+    {
+        layer_list copies;
+        for (const auto& layer : _layers)
+            copies.push_back(layer->clone());
+        return copies;
+    }
+
+    static std::vector<T> forward(const layer_list& layers, const std::vector<T>& inputs)
+    {
+        std::vector<T> layer_input = inputs;
+        for (auto& layer : layers)
+        {
+            layer->forward(layer_input);
+            layer_input = layer->_neurons; // Output of current layer is input to next
+        }
+        return layer_input; // Output of last layer
+    }
+
+    void calculate_gradients(const layer_list& layers, const std::vector<T>& targets) const
     {
         // Start with the gradient of the loss, then let each layer pass it back to the one before it
-        std::vector<T> gradient = _loss_function.derivative(_layers.back()->_neurons, targets);
-        for (size_t i = _layers.size(); i-- > 0;)
+        std::vector<T> gradient = _loss_function.derivative(layers.back()->_neurons, targets);
+        for (size_t i = layers.size(); i-- > 0;)
         {
-            gradient = _layers[i]->calculate_errors(gradient);
-            _layers[i]->calculate_weight_gradients();
+            gradient = layers[i]->calculate_errors(gradient);
+            layers[i]->calculate_weight_gradients();
         }
     }
 
@@ -914,14 +1041,8 @@ bool run_gradient_check()
     return passed;
 }
 
-struct cifar10_image
-{
-    std::vector<float> pixels; // 3 channels of 32x32, the layout conv_layer expects
-    size_t label;
-};
-
 // Adds the first images of a CIFAR-10 file to images, until there are max_images in total.
-void load_cifar10(const std::string& path, size_t max_images, std::vector<cifar10_image>& images)
+void load_cifar10(const std::string& path, size_t max_images, std::vector<training_example<float>>& images)
 {
     const size_t images_per_file = 10000;
     const size_t pixels_per_image = 3 * 32 * 32;
@@ -934,29 +1055,32 @@ void load_cifar10(const std::string& path, size_t max_images, std::vector<cifar1
     {
         auto [label, bytes] = get_image(mm, (uint32_t)i);
 
-        cifar10_image image;
-        image.label = label;
-        image.pixels.resize(pixels_per_image);
+        training_example<float> image;
+        image.targets.resize(10, 0.0f);
+        image.targets[label] = 1.0f;
+        image.inputs.resize(pixels_per_image); // 3 channels of 32x32, the layout conv_layer expects
 
         // Go from 0..255 to -1..1. Networks learn best from small numbers centered around 0.
         for (size_t p = 0; p < pixels_per_image; ++p)
-            image.pixels[p] = bytes[p] / 127.5f - 1.0f;
+            image.inputs[p] = bytes[p] / 127.5f - 1.0f;
 
         images.push_back(std::move(image));
     }
 }
 
 // The percentage of images the network gets right. Its answer is the class with the highest probability.
-float cifar10_accuracy(neural_network<float>& nn, const std::vector<cifar10_image>& images)
+float cifar10_accuracy(const neural_network<float>& nn, const std::vector<training_example<float>>& images)
 {
-    size_t correct = 0;
-    for (const auto& image : images)
-    {
-        auto outputs = nn.forward(image.pixels);
-        size_t answer = std::max_element(outputs.begin(), outputs.end()) - outputs.begin();
-        if (answer == image.label)
-            ++correct;
-    }
+    auto is_correct = [&nn](const training_example<float>& image) {
+        auto outputs = nn.predict(image.inputs);
+        auto answer = std::max_element(outputs.begin(), outputs.end()) - outputs.begin();
+        return image.targets[answer] == 1.0f;
+    };
+#ifdef __cpp_lib_execution
+    auto correct = std::count_if(std::execution::par, images.begin(), images.end(), is_correct);
+#else
+    auto correct = std::count_if(images.begin(), images.end(), is_correct);
+#endif
     return 100.0f * correct / images.size();
 }
 
@@ -966,9 +1090,9 @@ float cifar10_accuracy(neural_network<float>& nn, const std::vector<cifar10_imag
 // the accuracy on test images, which it never trains on, stays low. That is a good test of the code,
 // because a network that can't even memorize a few images has a bug. To get better at the test images,
 // give it more images to train on.
-void run_cifar10_demo(size_t num_images, int num_epochs)
+void run_cifar10_demo(size_t num_images, int num_epochs, size_t batch_size)
 {
-    std::vector<cifar10_image> train_images, test_images;
+    std::vector<training_example<float>> train_images, test_images;
     for (int i = 1; i <= 5 && train_images.size() < num_images; ++i)
         load_cifar10("data/data_batch_" + std::to_string(i) + ".bin", num_images, train_images);
     load_cifar10("data/test_batch.bin", 1000, test_images);
@@ -976,7 +1100,7 @@ void run_cifar10_demo(size_t num_images, int num_epochs)
     // The image gets smaller while the number of channels grows: from a few channels that say what color
     // is at an exact position, to many that say which patterns are in a general area.
     auto relu = activation_functions<float>::leaky_relu;
-    neural_network<float> nn(0.001f, loss_functions<float>::cross_entropy, std::make_unique<adam_optimizer<float>>());
+    neural_network<float> nn(0.002f, loss_functions<float>::cross_entropy, std::make_unique<adam_optimizer<float>>());
     nn.add_layer(std::make_shared<conv_layer<float>>(3, 32, 32, 16, 3, 1, relu));  //  3x32x32 -> 16x32x32
     nn.add_layer(std::make_shared<max_pool_layer<float>>(16, 32, 32));             // 16x32x32 -> 16x16x16
     nn.add_layer(std::make_shared<conv_layer<float>>(16, 16, 16, 32, 3, 1, relu)); // 16x16x16 -> 32x16x16
@@ -993,14 +1117,11 @@ void run_cifar10_demo(size_t num_images, int num_epochs)
         std::shuffle(train_images.begin(), train_images.end(), rng);
 
         float total_loss = 0;
-        for (const auto& image : train_images)
+        for (size_t i = 0; i < train_images.size(); i += batch_size)
         {
-            std::vector<float> expected(10, 0.0f);
-            expected[image.label] = 1.0f;
-
-            auto outputs = nn.forward(image.pixels);
-            total_loss += nn.compute_loss(outputs, expected);
-            nn.backpropagate(image.pixels, expected);
+            size_t count = std::min(batch_size, train_images.size() - i); // The last batch can be smaller
+            auto first = train_images.begin() + i;
+            total_loss += nn.train_batch(first, first + count) * count;
         }
 
         std::chrono::duration<float> seconds = std::chrono::steady_clock::now() - start;
@@ -1016,20 +1137,21 @@ int main(int argc, char* argv[])
     if (argc > 1 && std::strcmp(argv[1], "--check-gradients") == 0)
         return run_gradient_check() ? 0 : 1;
 
-    // "dim_nn --cifar10 [images] [epochs]" trains on photos instead of irises
+    // "dim_nn --cifar10 [images] [epochs] [batch size]" trains on photos instead of irises
     if (argc > 1 && std::strcmp(argv[1], "--cifar10") == 0)
     {
         int num_images = argc > 2 ? std::atoi(argv[2]) : 500;
-        int num_epochs = argc > 3 ? std::atoi(argv[3]) : 10;
-        if (num_images < 1 || num_epochs < 1)
+        int num_epochs = argc > 3 ? std::atoi(argv[3]) : 15;
+        int batch_size = argc > 4 ? std::atoi(argv[4]) : 32;
+        if (num_images < 1 || num_epochs < 1 || batch_size < 1)
         {
-            printf("Usage: dim_nn --cifar10 [images] [epochs]\n");
+            printf("Usage: dim_nn --cifar10 [images] [epochs] [batch size]\n");
             return 1;
         }
 
         try
         {
-            run_cifar10_demo(num_images, num_epochs);
+            run_cifar10_demo(num_images, num_epochs, batch_size);
         }
         catch (const std::exception& e)
         {

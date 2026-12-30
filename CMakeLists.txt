@@ -15,3 +15,11 @@ if(MSVC)
 endif()
 
 add_executable(dim_nn dim_nn.cpp mm.h cifar10.h cifar10.cpp)
+
+# GCC's standard library uses Intel's TBB for std::execution::par. Without it everything runs on one thread.
+if(NOT MSVC)
+    find_package(TBB QUIET)
+    if(TBB_FOUND)
+        target_link_libraries(dim_nn PRIVATE TBB::tbb)
+    endif()
+endif()

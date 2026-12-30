@@ -52,7 +52,10 @@ cmake --build build --config Release
 | Command | What it does |
 |---|---|
 | `dim_nn` | Learns to tell 3 species of iris apart |
-| `dim_nn --cifar10 [images] [epochs]` | Trains a convolutional network on photos (500 images and 10 epochs by default) |
+| `dim_nn --cifar10 [images] [epochs] [batch size]` | Trains a convolutional network on photos (500 images, 15 epochs and batches of 32 by default) |
 | `dim_nn --check-gradients` | Checks that backpropagation is correct |
 
 For CIFAR-10, download the photos first with `python get_cifar10.py`, and run `dim_nn` from this directory.
+
+Batches are spread over all CPU cores with C++17's `std::execution::par`. GCC needs TBB for that (`libtbb-dev` on
+Debian and Ubuntu), without it everything still works but on one core.
