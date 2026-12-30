@@ -34,3 +34,5 @@
 build/
 .vscode/
 data/
+*.weights
+*.weights.tmp
