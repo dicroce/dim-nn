@@ -278,6 +278,8 @@ public:
     fil(const std::string& name, const std::string& mode) :
         _f(fopen(name.c_str(), mode.c_str()))
     {
+        if(!_f)
+            throw std::runtime_error("Unable to open " + name);
     }
     ~fil()
     {

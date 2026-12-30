@@ -34,7 +34,10 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <unordered_map>
+#include <chrono>
+#include <string>
 #include "iris.h"
+#include "cifar10.h"
 
 using namespace std;
 
@@ -911,11 +914,130 @@ bool run_gradient_check()
     return passed;
 }
 
+struct cifar10_image
+{
+    std::vector<float> pixels; // 3 channels of 32x32, the layout conv_layer expects
+    size_t label;
+};
+
+// Adds the first images of a CIFAR-10 file to images, until there are max_images in total.
+void load_cifar10(const std::string& path, size_t max_images, std::vector<cifar10_image>& images)
+{
+    const size_t images_per_file = 10000;
+    const size_t pixels_per_image = 3 * 32 * 32;
+
+    fil file(path, "rb");
+    r_memory_map mm(file.fd(), 0, images_per_file * (1 + pixels_per_image), r_memory_map::RMM_PROT_READ,
+                    r_memory_map::RMM_TYPE_FILE | r_memory_map::RMM_SHARED);
+
+    for (size_t i = 0; i < images_per_file && images.size() < max_images; ++i)
+    {
+        auto [label, bytes] = get_image(mm, (uint32_t)i);
+
+        cifar10_image image;
+        image.label = label;
+        image.pixels.resize(pixels_per_image);
+
+        // Go from 0..255 to -1..1. Networks learn best from small numbers centered around 0.
+        for (size_t p = 0; p < pixels_per_image; ++p)
+            image.pixels[p] = bytes[p] / 127.5f - 1.0f;
+
+        images.push_back(std::move(image));
+    }
+}
+
+// The percentage of images the network gets right. Its answer is the class with the highest probability.
+float cifar10_accuracy(neural_network<float>& nn, const std::vector<cifar10_image>& images)
+{
+    size_t correct = 0;
+    for (const auto& image : images)
+    {
+        auto outputs = nn.forward(image.pixels);
+        size_t answer = std::max_element(outputs.begin(), outputs.end()) - outputs.begin();
+        if (answer == image.label)
+            ++correct;
+    }
+    return 100.0f * correct / images.size();
+}
+
+// Trains a small convolutional network to recognize what is in a photo.
+//
+// With few images it will learn them by heart: the accuracy on the training images goes up to 100%, while
+// the accuracy on test images, which it never trains on, stays low. That is a good test of the code,
+// because a network that can't even memorize a few images has a bug. To get better at the test images,
+// give it more images to train on.
+void run_cifar10_demo(size_t num_images, int num_epochs)
+{
+    std::vector<cifar10_image> train_images, test_images;
+    for (int i = 1; i <= 5 && train_images.size() < num_images; ++i)
+        load_cifar10("data/data_batch_" + std::to_string(i) + ".bin", num_images, train_images);
+    load_cifar10("data/test_batch.bin", 1000, test_images);
+
+    // The image gets smaller while the number of channels grows: from a few channels that say what color
+    // is at an exact position, to many that say which patterns are in a general area.
+    auto relu = activation_functions<float>::leaky_relu;
+    neural_network<float> nn(0.001f, loss_functions<float>::cross_entropy, std::make_unique<adam_optimizer<float>>());
+    nn.add_layer(std::make_shared<conv_layer<float>>(3, 32, 32, 16, 3, 1, relu));  //  3x32x32 -> 16x32x32
+    nn.add_layer(std::make_shared<max_pool_layer<float>>(16, 32, 32));             // 16x32x32 -> 16x16x16
+    nn.add_layer(std::make_shared<conv_layer<float>>(16, 16, 16, 32, 3, 1, relu)); // 16x16x16 -> 32x16x16
+    nn.add_layer(std::make_shared<max_pool_layer<float>>(32, 16, 16));             // 32x16x16 -> 32x8x8
+    nn.add_layer(std::make_shared<dense_layer<float>>(10, 32 * 8 * 8, activation_functions<float>::softmax));
+
+    printf("Training on %zu images, testing on %zu others. Guessing would get about 10%% right.\n",
+           train_images.size(), test_images.size());
+
+    std::default_random_engine rng(42);
+    for (int epoch = 1; epoch <= num_epochs; ++epoch)
+    {
+        auto start = std::chrono::steady_clock::now();
+        std::shuffle(train_images.begin(), train_images.end(), rng);
+
+        float total_loss = 0;
+        for (const auto& image : train_images)
+        {
+            std::vector<float> expected(10, 0.0f);
+            expected[image.label] = 1.0f;
+
+            auto outputs = nn.forward(image.pixels);
+            total_loss += nn.compute_loss(outputs, expected);
+            nn.backpropagate(image.pixels, expected);
+        }
+
+        std::chrono::duration<float> seconds = std::chrono::steady_clock::now() - start;
+        printf("Epoch: %d, Loss: %.4f, Training images: %.1f%%, Test images: %.1f%%, Training time: %.1fs\n", epoch,
+               total_loss / train_images.size(), cifar10_accuracy(nn, train_images), cifar10_accuracy(nn, test_images), seconds.count());
+        fflush(stdout);
+    }
+}
+
 int main(int argc, char* argv[])
 {
     // "dim_nn --check-gradients" verifies backpropagation instead of training
     if (argc > 1 && std::strcmp(argv[1], "--check-gradients") == 0)
         return run_gradient_check() ? 0 : 1;
+
+    // "dim_nn --cifar10 [images] [epochs]" trains on photos instead of irises
+    if (argc > 1 && std::strcmp(argv[1], "--cifar10") == 0)
+    {
+        int num_images = argc > 2 ? std::atoi(argv[2]) : 500;
+        int num_epochs = argc > 3 ? std::atoi(argv[3]) : 10;
+        if (num_images < 1 || num_epochs < 1)
+        {
+            printf("Usage: dim_nn --cifar10 [images] [epochs]\n");
+            return 1;
+        }
+
+        try
+        {
+            run_cifar10_demo(num_images, num_epochs);
+        }
+        catch (const std::exception& e)
+        {
+            printf("%s\nRun get_cifar10.py first, and start dim_nn from the directory that contains \"data\".\n", e.what());
+            return 1;
+        }
+        return 0;
+    }
 
     // Normalize the input data
     std::vector<float> sepal_lengths, sepal_widths, petal_lengths, petal_widths;
