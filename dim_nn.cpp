@@ -37,6 +37,8 @@
 #include <unordered_map>
 #include <chrono>
 #include <execution>
+#include <filesystem>
+#include <limits>
 #include <string>
 #include "iris.h"
 #include "cifar10.h"
@@ -893,6 +895,94 @@ public:
         return worst;
     }
 
+    // Writes all weights to a text file, so that a trained network can be used again later. Go ahead and open
+    // it in an editor! The file looks like this:
+    //
+    //     dim-nn-weights 1         the kind of file, and the version of the format
+    //     5                        the number of layers
+    //     16 28                    layer 1 has 16 rows of 28 weights (the last one in a row is the bias)
+    //     0.0123 -0.456 ...        the 16 rows
+    //     0 0                      layer 2 has no weights, it must be a pooling layer
+    //     ...
+    //
+    // Only the weights are saved. The code that loads them has to add the same layers first.
+    void save(const std::string& path) const
+    {
+        // Write to a temporary file and rename it at the end. If something goes wrong halfway, like a full
+        // disk, the previous file is still there.
+        const std::string temp_path = path + ".tmp";
+        {
+            std::ofstream file(temp_path);
+
+            // max_digits10 is the number of digits needed to get exactly the same number back when reading
+            file.precision(std::numeric_limits<T>::max_digits10);
+
+            file << "dim-nn-weights 1\n" << _layers.size() << "\n";
+            for (const auto& layer : _layers)
+            {
+                const auto& weights = layer->_weights;
+                file << weights.size() << " " << (weights.empty() ? 0 : weights[0].size()) << "\n";
+                for (const auto& row : weights)
+                {
+                    // An ostream_iterator makes a file look like a container, so std::copy can write to it
+                    std::copy(row.begin(), row.end(), std::ostream_iterator<T>(file, " "));
+                    file << "\n";
+                }
+            }
+
+            file.close(); // Writes what is still in memory, which can fail too
+            if (!file)
+                throw std::runtime_error("Unable to write " + temp_path);
+        }
+        std::filesystem::rename(temp_path, path);
+    }
+
+    // Reads weights written by save(). The network must have the same layers as the one that was saved. If
+    // anything is wrong with the file this throws, and the network keeps the weights it had.
+    //
+    // You can continue training afterwards, but the optimizer starts fresh: Adam's running averages are not
+    // in the file.
+    void load(const std::string& path)
+    {
+        std::ifstream file(path);
+        if (!file)
+            throw std::runtime_error("Unable to open " + path);
+
+        std::string kind;
+        int version = 0;
+        size_t num_layers = 0;
+        file >> kind >> version >> num_layers;
+        if (!file || kind != "dim-nn-weights" || version != 1)
+            throw std::runtime_error(path + " is not a dim-nn weights file.");
+        if (num_layers != _layers.size())
+            throw std::runtime_error(path + " is for a network with a different number of layers.");
+
+        std::vector<std::vector<std::vector<T>>> loaded;
+        for (const auto& layer : _layers)
+        {
+            auto weights = layer->_weights; // The right shape, the values are replaced below
+
+            size_t num_rows = 0, row_size = 0;
+            file >> num_rows >> row_size;
+            if (file && (num_rows != weights.size() || row_size != (weights.empty() ? 0 : weights[0].size())))
+                throw std::runtime_error(path + " is for a network with different layers.");
+
+            // Not std::copy_n with an istream_iterator, tempting as it is: that isn't allowed to read past the
+            // end, so it can crash on a file that was cut short. After a failure >> simply does nothing.
+            for (auto& row : weights)
+                for (auto& weight : row)
+                    file >> weight;
+
+            if (!file)
+                throw std::runtime_error(path + " is damaged or incomplete.");
+            loaded.push_back(std::move(weights));
+        }
+
+        // Everything was fine, so now it is safe to change the network
+        for (size_t l = 0; l < _layers.size(); ++l)
+            _layers[l]->_weights = std::move(loaded[l]);
+    }
+
 private:
     using layer_list = std::vector<std::shared_ptr<layer<T>>>;
 
@@ -1085,19 +1175,9 @@ float cifar10_accuracy(const neural_network<float>& nn, const std::vector<traini
     return 100.0f * correct / images.size();
 }
 
-// Trains a small convolutional network to recognize what is in a photo.
-//
-// With few images it will learn them by heart: the accuracy on the training images goes up to 100%, while
-// the accuracy on test images, which it never trains on, stays low. That is a good test of the code,
-// because a network that can't even memorize a few images has a bug. To get better at the test images,
-// give it more images to train on.
-void run_cifar10_demo(size_t num_images, int num_epochs, size_t batch_size)
+// A small convolutional network that recognizes what is in a photo.
+neural_network<float> make_cifar10_network()
 {
-    std::vector<training_example<float>> train_images, test_images;
-    for (int i = 1; i <= 5 && train_images.size() < num_images; ++i)
-        load_cifar10("data/data_batch_" + std::to_string(i) + ".bin", num_images, train_images);
-    load_cifar10("data/test_batch.bin", 1000, test_images);
-
     // The image gets smaller while the number of channels grows: from a few channels that say what color
     // is at an exact position, to many that say which patterns are in a general area.
     auto relu = activation_functions<float>::leaky_relu;
@@ -1107,6 +1187,31 @@ void run_cifar10_demo(size_t num_images, int num_epochs, size_t batch_size)
     nn.add_layer(std::make_shared<conv_layer<float>>(16, 16, 16, 32, 3, 1, relu)); // 16x16x16 -> 32x16x16
     nn.add_layer(std::make_shared<max_pool_layer<float>>(32, 16, 16));             // 32x16x16 -> 32x8x8
     nn.add_layer(std::make_shared<dense_layer<float>>(10, 32 * 8 * 8, activation_functions<float>::softmax));
+    return nn;
+}
+
+// Trains the network to recognize photos.
+//
+// With few images it will learn them by heart: the accuracy on the training images goes up to 100%, while
+// the accuracy on test images, which it never trains on, stays low. That is a good test of the code,
+// because a network that can't even memorize a few images has a bug. To get better at the test images,
+// give it more images to train on.
+//
+// If weights_path isn't empty the weights are saved there after every epoch, so you can stop at any time. If
+// the file already exists, training continues from those weights.
+void run_cifar10_demo(size_t num_images, int num_epochs, size_t batch_size, const std::string& weights_path)
+{
+    std::vector<training_example<float>> train_images, test_images;
+    for (int i = 1; i <= 5 && train_images.size() < num_images; ++i)
+        load_cifar10("data/data_batch_" + std::to_string(i) + ".bin", num_images, train_images);
+    load_cifar10("data/test_batch.bin", 1000, test_images);
+
+    auto nn = make_cifar10_network();
+    if (!weights_path.empty() && std::filesystem::exists(weights_path))
+    {
+        nn.load(weights_path);
+        printf("Continuing with the weights in %s\n", weights_path.c_str());
+    }
 
     printf("Training on %zu images, testing on %zu others. Guessing would get about 10%% right.\n",
            train_images.size(), test_images.size());
@@ -1129,7 +1234,33 @@ void run_cifar10_demo(size_t num_images, int num_epochs, size_t batch_size)
         printf("Epoch: %d, Loss: %.4f, Training images: %.1f%%, Test images: %.1f%%, Training time: %.1fs\n", epoch,
                total_loss / train_images.size(), cifar10_accuracy(nn, train_images), cifar10_accuracy(nn, test_images), seconds.count());
         fflush(stdout);
+
+        if (!weights_path.empty())
+            nn.save(weights_path);
     }
+}
+
+// Tries a network that was trained and saved earlier on all 10000 test images, and shows some of its answers.
+void run_cifar10_test(const std::string& weights_path)
+{
+    const char* names[] = {"airplane", "automobile", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck"};
+
+    auto nn = make_cifar10_network();
+    nn.load(weights_path);
+
+    std::vector<training_example<float>> images;
+    load_cifar10("data/test_batch.bin", 10000, images);
+
+    for (size_t i = 0; i < 10; ++i)
+    {
+        auto outputs = nn.predict(images[i].inputs);
+        auto answer = std::max_element(outputs.begin(), outputs.end()) - outputs.begin();
+        auto truth = std::max_element(images[i].targets.begin(), images[i].targets.end()) - images[i].targets.begin();
+        printf("%-10s  I think it's: %-10s (%.0f%% sure)%s\n", names[truth], names[answer], 100 * outputs[answer],
+               answer == truth ? "" : "  <- wrong");
+    }
+
+    printf("Right on %.1f%% of %zu test images.\n", cifar10_accuracy(nn, images), images.size());
 }
 
 int main(int argc, char* argv[])
@@ -1138,7 +1269,7 @@ int main(int argc, char* argv[])
     if (argc > 1 && std::strcmp(argv[1], "--check-gradients") == 0)
         return run_gradient_check() ? 0 : 1;
 
-    // "dim_nn --cifar10 [images] [epochs] [batch size]" trains on photos instead of irises
+    // "dim_nn --cifar10 [images] [epochs] [batch size] [weights file]" trains on photos instead of irises
     if (argc > 1 && std::strcmp(argv[1], "--cifar10") == 0)
     {
         int num_images = argc > 2 ? std::atoi(argv[2]) : 500;
@@ -1146,17 +1277,32 @@ int main(int argc, char* argv[])
         int batch_size = argc > 4 ? std::atoi(argv[4]) : 32;
         if (num_images < 1 || num_epochs < 1 || batch_size < 1)
         {
-            printf("Usage: dim_nn --cifar10 [images] [epochs] [batch size]\n");
+            printf("Usage: dim_nn --cifar10 [images] [epochs] [batch size] [weights file]\n");
             return 1;
         }
 
         try
         {
-            run_cifar10_demo(num_images, num_epochs, batch_size);
+            run_cifar10_demo(num_images, num_epochs, batch_size, argc > 5 ? argv[5] : "");
         }
         catch (const std::exception& e)
         {
-            printf("%s\nRun get_cifar10.py first, and start dim_nn from the directory that contains \"data\".\n", e.what());
+            printf("%s\nIf photos are missing, run get_cifar10.py first and start dim_nn from the directory that contains \"data\".\n", e.what());
+            return 1;
+        }
+        return 0;
+    }
+
+    // "dim_nn --cifar10-test <weights file>" shows what a network trained with the command above has learned
+    if (argc > 2 && std::strcmp(argv[1], "--cifar10-test") == 0)
+    {
+        try
+        {
+            run_cifar10_test(argv[2]);
+        }
+        catch (const std::exception& e)
+        {
+            printf("%s\n", e.what());
             return 1;
         }
         return 0;
