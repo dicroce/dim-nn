@@ -72,10 +72,18 @@ cmake --build build --config Release
 | Command | What it does |
 |---|---|
 | `dim_nn` | Learns to tell 3 species of iris apart |
-| `dim_nn --cifar10 [images] [epochs] [batch size]` | Learns to recognize photos (500 images, 15 epochs and batches of 32 by default) |
+| `dim_nn --cifar10 [images] [epochs] [batch size] [weights file]` | Learns to recognize photos (500 images, 15 epochs and batches of 32 by default) |
+| `dim_nn --cifar10-test <weights file>` | Shows what a trained network makes of photos it has never seen |
 | `dim_nn --check-gradients` | Checks that backpropagation is right |
 
 The program ends up in `build`, or in `build\Release` with Visual Studio. For the photos, first run `python get_cifar10.py` to download [CIFAR-10](https://www.cs.toronto.edu/~kriz/cifar.html) (about 170 MB), then start `dim_nn` from this directory.
+
+Give it a weights file to keep what it learned. Run the same command again to continue training where it left off:
+
+```
+dim_nn --cifar10 50000 1 32 photos.weights
+dim_nn --cifar10-test photos.weights
+```
 
 > **On Linux:** GCC needs TBB to use more than one core (`libtbb-dev` on Debian and Ubuntu). Without it everything still works, just slower.
 
