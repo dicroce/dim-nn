@@ -41,7 +41,10 @@ template<typename T>
 struct activation_function
 {
     std::function<void(std::vector<T>&)> activation;
-    std::function<void(const std::vector<T>&, std::vector<T>&)> derivative;
+
+    // derivative(x, y, grad): x is the input to the activation and y is its output. On entry grad holds
+    // the gradient of the loss with respect to y, on return it holds the gradient with respect to x.
+    std::function<void(const std::vector<T>&, const std::vector<T>&, std::vector<T>&)> derivative;
 };
 
 template<typename T>
@@ -52,10 +55,9 @@ struct activation_functions
             for (auto& val : x)
                 val = (val > T(0)) ? val : T(0);
         },
-        [](const std::vector<T>& x, std::vector<T>& dx) {
-            dx.resize(x.size());
+        [](const std::vector<T>& x, const std::vector<T>& y, std::vector<T>& grad) {
             for (size_t i = 0; i < x.size(); ++i)
-                dx[i] = T(x[i] > 0);
+                grad[i] *= (x[i] > T(0)) ? T(1) : T(0);
         }
     };
 
@@ -64,10 +66,9 @@ struct activation_functions
             for (auto& val : x)
                 val = (val > T(0)) ? val : T(0.01) * val;
         },
-        [](const std::vector<T>& x, std::vector<T>& dx) {
-            dx.resize(x.size());
+        [](const std::vector<T>& x, const std::vector<T>& y, std::vector<T>& grad) {
             for (size_t i = 0; i < x.size(); ++i)
-                dx[i] = (x[i] > T(0)) ? T(1) : T(0.01);
+                grad[i] *= (x[i] > T(0)) ? T(1) : T(0.01);
         }
     };
 
@@ -84,9 +85,13 @@ struct activation_functions
                 x[i] = exp_values[i] / sum_exp;
             }
         },
-        [](const std::vector<T>& y, std::vector<T>& dy) {
-            dy.resize(y.size());
-            // Note: For cross-entropy loss with softmax, derivative simplifies and is handled in loss function
+        [](const std::vector<T>& x, const std::vector<T>& y, std::vector<T>& grad) {
+            // Every output depends on every input: dy[j]/dx[i] = y[j] * ((i == j) - y[i]).
+            // Summing grad[j] * dy[j]/dx[i] over j simplifies to the following. (With cross-entropy
+            // loss this works out to the well known outputs - targets.)
+            T dot = std::inner_product(y.begin(), y.end(), grad.begin(), T(0));
+            for (size_t i = 0; i < y.size(); ++i)
+                grad[i] = y[i] * (grad[i] - dot);
         }
     };
 };
@@ -125,22 +130,23 @@ struct loss_functions {
 
     inline static const loss_function<T> cross_entropy =
     {
-        // Cross-Entropy Loss
+        // Cross-Entropy Loss. min() avoids log(0) and dividing by 0. It has to be far smaller than any
+        // realistic output, otherwise the gradient vanishes when the network is confidently wrong.
         [](const std::vector<T>& outputs, const std::vector<T>& targets)
         {
             T sum = 0;
             for (size_t i = 0; i < outputs.size(); ++i)
             {
-                sum -= targets[i] * std::log(outputs[i] + std::numeric_limits<T>::epsilon());
+                sum -= targets[i] * std::log(outputs[i] + std::numeric_limits<T>::min());
             }
-            return sum / outputs.size();
+            return sum;
         },
         // Derivative of Cross-Entropy Loss
         [](const std::vector<T>& outputs, const std::vector<T>& targets)
         {
             std::vector<T> result(outputs.size());
             for (size_t i = 0; i < outputs.size(); ++i)
-                result[i] = (outputs[i] - targets[i]) / outputs.size();
+                result[i] = -targets[i] / (outputs[i] + std::numeric_limits<T>::min());
             return result;
         }
     };
@@ -182,9 +188,11 @@ public:
             w[i] = dist(gen);
     }
 
+    virtual ~layer() = default;
+
     virtual void forward(const std::vector<T>& inputs) = 0;
-    virtual void backward(const std::vector<T>& prev_layer_neurons, T learningRate) = 0;
-    virtual void backward(const std::vector<T>& prev_layer_neurons, T learningRate,
+    virtual void backward(const std::vector<T>& inputs, T learningRate) = 0;
+    virtual void backward(const std::vector<T>& inputs, T learningRate,
                           std::vector<std::vector<T>>& m, std::vector<std::vector<T>>& v,
                           size_t t, T beta1, T beta2, T epsilon) = 0;
 };
@@ -192,6 +200,8 @@ public:
 template<typename T>
 class optimizer {
 public:
+    virtual ~optimizer() = default;
+
     virtual void update_weights(std::vector<std::shared_ptr<layer<T>>>& layers, T learning_rate) = 0;
 };
 
@@ -201,8 +211,7 @@ public:
     void update_weights(std::vector<std::shared_ptr<layer<T>>>& layers, T learning_rate) override {
         for (size_t idx = 0; idx < layers.size(); ++idx) {
             auto& layer = layers[idx];
-            auto prev_layer = idx > 0 ? layers[idx - 1] : nullptr;
-            layer->backward(prev_layer ? prev_layer->_neurons : std::vector<T>(), learning_rate);
+            layer->backward(layer->_inputs, learning_rate);
         }
     }
 };
@@ -220,7 +229,6 @@ public:
 
         for (size_t idx = 0; idx < layers.size(); ++idx) {
             auto& layer = layers[idx];
-            auto prev_layer = idx > 0 ? layers[idx - 1] : nullptr;
 
             if (_m.find(layer.get()) == _m.end()) {
                 _m[layer.get()].resize(layer->_weights.size());
@@ -231,7 +239,7 @@ public:
                 }
             }
 
-            layer->backward(prev_layer ? prev_layer->_neurons : std::vector<T>(), learning_rate,
+            layer->backward(layer->_inputs, learning_rate,
                             _m[layer.get()], _v[layer.get()], _t, _beta1, _beta2, _epsilon);
         }
     }
@@ -262,29 +270,29 @@ public:
             // Add the bias term
             this->_unactivated_neurons[i] += this->_weights[i].back();
         }
-        this->_activation_func.activation(this->_unactivated_neurons);
         this->_neurons = this->_unactivated_neurons;
+        this->_activation_func.activation(this->_neurons);
     }
 
-    void backward(const std::vector<T>& prev_layer_neurons, T learningRate) override
+    void backward(const std::vector<T>& inputs, T learningRate) override
     {
         for (size_t i = 0; i < this->_neurons.size(); ++i)
         {
-            for (size_t j = 0; j < prev_layer_neurons.size(); ++j)
-                this->_weights[i][j] -= learningRate * this->_errors[i] * prev_layer_neurons[j];
+            for (size_t j = 0; j < inputs.size(); ++j)
+                this->_weights[i][j] -= learningRate * this->_errors[i] * inputs[j];
             this->_weights[i].back() -= learningRate * this->_errors[i]; // Update bias
         }
     }
 
-    void backward(const std::vector<T>& prev_layer_neurons, T learningRate,
+    void backward(const std::vector<T>& inputs, T learningRate,
                   std::vector<std::vector<T>>& m, std::vector<std::vector<T>>& v,
                   size_t t, T beta1, T beta2, T epsilon) override
     {
         for (size_t i = 0; i < this->_neurons.size(); ++i)
         {
-            for (size_t j = 0; j < prev_layer_neurons.size(); ++j)
+            for (size_t j = 0; j < inputs.size(); ++j)
             {
-                T g = this->_errors[i] * prev_layer_neurons[j];
+                T g = this->_errors[i] * inputs[j];
                 m[i][j] = beta1 * m[i][j] + (1 - beta1) * g;
                 v[i][j] = beta2 * v[i][j] + (1 - beta2) * g * g;
 
@@ -306,26 +314,22 @@ public:
         }
     }
 
-    void calculate_errors(const std::vector<T>& target_or_next_layer_errors, const std::vector<std::vector<T>>& next_layer_weights, bool is_output_layer)
+    // loss_gradient is the gradient of the loss with respect to this layer's outputs
+    void calculate_output_errors(const std::vector<T>& loss_gradient)
     {
-        if (is_output_layer)
+        this->_errors = loss_gradient;
+        this->_activation_func.derivative(this->_unactivated_neurons, this->_neurons, this->_errors);
+    }
+
+    void calculate_hidden_errors(const std::vector<T>& next_layer_errors, const std::vector<std::vector<T>>& next_layer_weights)
+    {
+        for (size_t i = 0; i < this->_neurons.size(); ++i)
         {
-            // For cross-entropy loss with softmax activation, the error is outputs - targets
-            for (size_t i = 0; i < this->_neurons.size(); ++i)
-                this->_errors[i] = this->_neurons[i] - target_or_next_layer_errors[i];
+            this->_errors[i] = 0;
+            for (size_t j = 0; j < next_layer_errors.size(); ++j)
+                this->_errors[i] += next_layer_errors[j] * next_layer_weights[j][i];
         }
-        else
-        {
-            for (size_t i = 0; i < this->_neurons.size(); ++i)
-            {
-                this->_errors[i] = 0;
-                for (size_t j = 0; j < target_or_next_layer_errors.size(); ++j)
-                    this->_errors[i] += target_or_next_layer_errors[j] * next_layer_weights[j][i];
-                // Apply derivative of activation function
-                T derivative = this->_unactivated_neurons[i] > T(0) ? T(1) : T(0.01); // Leaky ReLU derivative
-                this->_errors[i] *= derivative;
-            }
-        }
+        this->_activation_func.derivative(this->_unactivated_neurons, this->_neurons, this->_errors);
     }
 };
 
@@ -359,9 +363,67 @@ public:
 
     void backpropagate(const std::vector<T>& inputs, const std::vector<T>& targets)
     {
+        calculate_errors(targets);
+
+        // Update weights using the optimizer
+        _optimizer->update_weights(_layers, _learning_rate);
+    }
+
+    // Compares the gradients from backpropagation with gradients measured by nudging each weight and
+    // watching the loss. Returns the worst relative error, which should be tiny (use T = double).
+    // The backpropagation gradients are recovered from a real SGD step with a learning rate of 1, so
+    // this tests the weight update as well as the error calculation. The weights are left unchanged.
+    T check_gradients(const std::vector<T>& inputs, const std::vector<T>& targets, T nudge = T(1e-6))
+    {
+        std::vector<std::vector<std::vector<T>>> original;
+        for (auto& layer : _layers)
+            original.push_back(layer->_weights);
+
+        forward(inputs);
+        calculate_errors(targets);
+        sgd_optimizer<T>().update_weights(_layers, T(1));
+
+        std::vector<std::vector<std::vector<T>>> stepped;
+        for (size_t l = 0; l < _layers.size(); ++l)
+        {
+            stepped.push_back(_layers[l]->_weights);
+            _layers[l]->_weights = original[l];
+        }
+
+        T worst = 0;
+        for (size_t l = 0; l < _layers.size(); ++l)
+        {
+            for (size_t i = 0; i < original[l].size(); ++i)
+            {
+                for (size_t j = 0; j < original[l][i].size(); ++j)
+                {
+                    T& weight = _layers[l]->_weights[i][j];
+
+                    weight = original[l][i][j] + nudge;
+                    T loss_up = compute_loss(forward(inputs), targets);
+                    weight = original[l][i][j] - nudge;
+                    T loss_down = compute_loss(forward(inputs), targets);
+                    weight = original[l][i][j];
+
+                    T measured = (loss_up - loss_down) / (2 * nudge);
+                    T backprop = original[l][i][j] - stepped[l][i][j];
+
+                    // The floor keeps rounding noise in near-zero gradients from looking like a big error
+                    T scale = std::max(std::abs(measured) + std::abs(backprop), T(1e-3));
+                    worst = std::max(worst, std::abs(measured - backprop) / scale);
+                }
+            }
+        }
+
+        return worst;
+    }
+
+private:
+    void calculate_errors(const std::vector<T>& targets)
+    {
         // Calculate errors for output layer
         auto output_layer = std::dynamic_pointer_cast<dense_layer<T>>(_layers.back());
-        output_layer->calculate_errors(targets, {}, true);
+        output_layer->calculate_output_errors(_loss_function.derivative(output_layer->_neurons, targets));
 
         // Calculate errors for hidden layers
         for (long i = _layers.size() - 2; i >= 0; --i)
@@ -369,22 +431,57 @@ public:
             auto layer = std::dynamic_pointer_cast<dense_layer<T>>(_layers[i]);
             auto next_layer = std::dynamic_pointer_cast<dense_layer<T>>(_layers[i + 1]);
 
-            layer->calculate_errors(next_layer->_errors, next_layer->_weights, false);
+            layer->calculate_hidden_errors(next_layer->_errors, next_layer->_weights);
         }
-
-        // Update weights using the optimizer
-        _optimizer->update_weights(_layers, _learning_rate);
     }
 
-private:
     float _learning_rate;
     std::vector<std::shared_ptr<layer<T>>> _layers;
     loss_function<T> _loss_function;
     std::unique_ptr<optimizer<T>> _optimizer;
 };
 
+// Checks backpropagation for one combination of activations and loss. Returns true if the gradients are right.
+bool check_network(const char* name, activation_function<double> hidden, activation_function<double> output, loss_function<double> loss)
+{
+    neural_network<double> nn(0.01f, loss);
+    nn.add_layer(std::make_shared<dense_layer<double>>(10, 4, hidden));
+    nn.add_layer(std::make_shared<dense_layer<double>>(10, 10, hidden));
+    nn.add_layer(std::make_shared<dense_layer<double>>(3, 10, output));
+
+    double worst = 0;
+    for (size_t species = 0; species < 3; ++species)
+    {
+        std::vector<double> targets(3, 0.0);
+        targets[species] = 1.0;
+        worst = std::max(worst, nn.check_gradients({0.2, 0.6, 0.4, 0.9}, targets));
+    }
+
+    bool passed = worst < 1e-5;
+    printf("%s: %s, worst relative error: %g\n", passed ? "passed" : "FAILED", name, worst);
+    return passed;
+}
+
+bool run_gradient_check()
+{
+    using act = activation_functions<double>;
+    using loss = loss_functions<double>;
+
+    bool passed = true;
+    passed &= check_network("leaky_relu, softmax, cross_entropy", act::leaky_relu, act::softmax, loss::cross_entropy);
+    passed &= check_network("relu, softmax, cross_entropy", act::relu, act::softmax, loss::cross_entropy);
+    passed &= check_network("relu, relu, mse", act::relu, act::relu, loss::mse);
+    passed &= check_network("leaky_relu, leaky_relu, mse", act::leaky_relu, act::leaky_relu, loss::mse);
+    passed &= check_network("leaky_relu, softmax, mse", act::leaky_relu, act::softmax, loss::mse);
+    return passed;
+}
+
 int main(int argc, char* argv[])
 {
+    // "dim_nn --check-gradients" verifies backpropagation instead of training
+    if (argc > 1 && std::strcmp(argv[1], "--check-gradients") == 0)
+        return run_gradient_check() ? 0 : 1;
+
     // Normalize the input data
     std::vector<float> sepal_lengths, sepal_widths, petal_lengths, petal_widths;
     for (const auto& iris : irises)

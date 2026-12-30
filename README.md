@@ -20,9 +20,9 @@ Here is an example that shows dim-nn learning the XOR function:
     // Train a neural network to learn the XOR function
     neural_network<float> nn(0.001, loss_functions<float>::mse, std::make_unique<adam_optimizer<float>>());
 
-    auto hiddenLayer1 = std::make_shared<dense_layer<float>>(4, 2, activation_functions<float>::relu);
-    auto hiddenLayer2 = std::make_shared<dense_layer<float>>(4, 4, activation_functions<float>::relu);
-    auto outputLayer = std::make_shared<dense_layer<float>>(1, 4, activation_functions<float>::relu);
+    auto hiddenLayer1 = std::make_shared<dense_layer<float>>(4, 2, activation_functions<float>::leaky_relu);
+    auto hiddenLayer2 = std::make_shared<dense_layer<float>>(4, 4, activation_functions<float>::leaky_relu);
+    auto outputLayer = std::make_shared<dense_layer<float>>(1, 4, activation_functions<float>::leaky_relu);
 
     nn.add_layer(std::dynamic_pointer_cast<layer<float>>(hiddenLayer1));
     nn.add_layer(std::dynamic_pointer_cast<layer<float>>(hiddenLayer2));

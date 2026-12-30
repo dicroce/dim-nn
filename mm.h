@@ -3,10 +3,24 @@
 #define __mm_h
 
 #include <utility>
-#include <sys/mman.h>
+#include <string>
 #include <stdexcept>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <sys/mman.h>
+#endif
 
 static const uint32_t MAX_MAPPING_LEN = 1048576000;
 
@@ -67,6 +81,12 @@ public:
         if( flags & RMM_FIXED )
             throw std::runtime_error( "r_memory_map does not support fixed mappings." );
 
+#ifdef _WIN32
+        _mem = _MapWindows( fd, offset, len, prot, flags );
+
+        if(_mem == nullptr)
+            throw std::runtime_error( "Unable to complete file mapping");
+#else
         _mem = mmap( NULL,
                     _length,
                     _GetPosixProtFlags( prot ),
@@ -76,6 +96,7 @@ public:
 
         if(_mem == MAP_FAILED)
             throw std::runtime_error( "Unable to complete file mapping");
+#endif
     }
     
     r_memory_map(const r_memory_map&) = delete;
@@ -127,17 +148,28 @@ public:
 
     void advise(int advice, void* addr = nullptr, size_t length = 0) const
     {
+#ifdef _WIN32
+        // Advice is only a performance hint, so it is ignored on Windows.
+        (void)advice; (void)addr; (void)length;
+#else
         int posixAdvice = _GetPosixAdvice( advice );
 
         int err = madvise( (addr)?addr:_mem, (length>0)?length:_length, posixAdvice );
 
         if( err != 0 )
             throw std::runtime_error( "Unable to apply memory mapping advice." );
+#endif
     }
 
     void flush(void* addr = nullptr, size_t length = 0, bool now = true)
     {
+#ifdef _WIN32
+        // This starts the writes but doesn't wait for the disk, even if now is true.
+        (void)now;
+        int err = FlushViewOfFile( (addr)?addr:_mem, (length>0)?length:_length ) ? 0 : -1;
+#else
         int err = msync( (addr)?addr:_mem, (length>0)?length:_length, (now) ? MS_SYNC : MS_ASYNC );
+#endif
 
         if( err != 0 )
             throw std::runtime_error("Unable to sync memory mapped file.");
@@ -148,11 +180,47 @@ private:
     {
         if(_mem != nullptr)
         {
+#ifdef _WIN32
+            UnmapViewOfFile( _mem );
+#else
             munmap( _mem, _length );
+#endif
             _mem = nullptr;
         }
     }
 
+#ifdef _WIN32
+    // Returns nullptr on failure. Note: offset must be a multiple of 64k on Windows.
+    static void* _MapWindows( int fd, int64_t offset, uint32_t len, uint32_t prot, uint32_t flags )
+    {
+        if( (prot & RMM_PROT_EXEC) || !(prot & (RMM_PROT_READ | RMM_PROT_WRITE)) )
+            throw std::runtime_error( "Only read and write mappings are supported on Windows." );
+
+        const bool anon = (flags & RMM_TYPE_ANON) != 0;
+
+        DWORD page = PAGE_READONLY;
+        DWORD access = FILE_MAP_READ;
+        if( prot & RMM_PROT_WRITE )
+        {
+            // Writes to a private file mapping must not reach the file
+            const bool copy = !anon && (flags & RMM_PRIVATE);
+            page = copy ? PAGE_WRITECOPY : PAGE_READWRITE;
+            access = copy ? FILE_MAP_COPY : (FILE_MAP_READ | FILE_MAP_WRITE);
+        }
+
+        // A size of 0 means the size of the file, so mapping past its end fails instead of growing it.
+        HANDLE file = anon ? INVALID_HANDLE_VALUE : (HANDLE)_get_osfhandle( fd );
+        HANDLE mapping = CreateFileMappingA( file, NULL, page, 0, anon ? len : 0, NULL );
+        if( mapping == NULL )
+            return nullptr;
+
+        const uint64_t start = anon ? 0 : (uint64_t)offset;
+        void* mem = MapViewOfFile( mapping, access, (DWORD)(start >> 32), (DWORD)start, len );
+
+        CloseHandle( mapping ); // The view keeps the mapping alive
+        return mem;
+    }
+#else
     int _GetPosixProtFlags( int prot ) const
     {
         int osProtFlags = 0;
@@ -198,6 +266,7 @@ private:
 
         return posixAdvice;
     }
+#endif
 
     void* _mem;
     uint32_t _length;
@@ -218,7 +287,11 @@ public:
 
     int fd()
     {
+#ifdef _WIN32
+        return _fileno(_f);
+#else
         return fileno(_f);
+#endif
     }
 private:
     FILE* _f;
