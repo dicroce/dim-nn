@@ -159,6 +159,7 @@ public:
     std::vector<T> _unactivated_neurons;
     std::vector<T> _errors;
     std::vector<std::vector<T>> _weights;
+    std::vector<std::vector<T>> _weight_gradients; // Same shape as _weights
     activation_function<T> _activation_func;
     std::vector<T> _inputs; // Store inputs for use in backward pass
 
@@ -175,6 +176,8 @@ public:
             w.resize(inputs_per_neuron + 1); // +1 for bias
             initialize_weights(w, inputs_per_neuron, num_neurons);
         }
+
+        _weight_gradients = _weights; // Only for the shape, the values are replaced during training
     }
 
     // Weight initialization with fixed seed for reproducibility
@@ -192,15 +195,13 @@ public:
 
     virtual void forward(const std::vector<T>& inputs) = 0;
 
-    // Takes the gradient of the loss with respect to this layer's outputs and stores what backward()
-    // needs in _errors. Returns the gradient with respect to this layer's inputs, which are the outputs
+    // Takes the gradient of the loss with respect to this layer's outputs and stores the
+    // result in _errors. Returns the gradient with respect to this layer's inputs, which are the outputs
     // of the layer before it. This way no layer needs to know what kind of layer its neighbors are.
     virtual std::vector<T> calculate_errors(const std::vector<T>& output_gradient) = 0;
 
-    virtual void backward(const std::vector<T>& inputs, T learningRate) = 0;
-    virtual void backward(const std::vector<T>& inputs, T learningRate,
-                          std::vector<std::vector<T>>& m, std::vector<std::vector<T>>& v,
-                          size_t t, T beta1, T beta2, T epsilon) = 0;
+    // Fills _weight_gradients using _errors and _inputs. The optimizers do the rest.
+    virtual void calculate_weight_gradients() = 0;
 };
 
 template<typename T>
@@ -215,9 +216,11 @@ template<typename T>
 class sgd_optimizer : public optimizer<T> {
 public:
     void update_weights(std::vector<std::shared_ptr<layer<T>>>& layers, T learning_rate) override {
-        for (size_t idx = 0; idx < layers.size(); ++idx) {
-            auto& layer = layers[idx];
-            layer->backward(layer->_inputs, learning_rate);
+        for (auto& layer : layers) {
+            for (size_t i = 0; i < layer->_weights.size(); ++i) {
+                for (size_t j = 0; j < layer->_weights[i].size(); ++j)
+                    layer->_weights[i][j] -= learning_rate * layer->_weight_gradients[i][j];
+            }
         }
     }
 };
@@ -233,20 +236,33 @@ public:
     void update_weights(std::vector<std::shared_ptr<layer<T>>>& layers, T learning_rate) override {
         ++_t;
 
-        for (size_t idx = 0; idx < layers.size(); ++idx) {
-            auto& layer = layers[idx];
+        // m and v start at zero, these correct for that
+        const double m_correction = 1 - std::pow(_beta1, _t);
+        const double v_correction = 1 - std::pow(_beta2, _t);
 
-            if (_m.find(layer.get()) == _m.end()) {
-                _m[layer.get()].resize(layer->_weights.size());
-                _v[layer.get()].resize(layer->_weights.size());
-                for (size_t i = 0; i < layer->_weights.size(); ++i) {
-                    _m[layer.get()][i].resize(layer->_weights[i].size(), 0);
-                    _v[layer.get()][i].resize(layer->_weights[i].size(), 0);
+        for (auto& layer : layers) {
+            auto& m = _m[layer.get()];
+            auto& v = _v[layer.get()];
+
+            if (m.empty()) {
+                for (auto& w : layer->_weights) {
+                    m.emplace_back(w.size(), T(0));
+                    v.emplace_back(w.size(), T(0));
                 }
             }
 
-            layer->backward(layer->_inputs, learning_rate,
-                            _m[layer.get()], _v[layer.get()], _t, _beta1, _beta2, _epsilon);
+            for (size_t i = 0; i < layer->_weights.size(); ++i) {
+                for (size_t j = 0; j < layer->_weights[i].size(); ++j) {
+                    T g = layer->_weight_gradients[i][j];
+                    m[i][j] = _beta1 * m[i][j] + (1 - _beta1) * g;
+                    v[i][j] = _beta2 * v[i][j] + (1 - _beta2) * g * g;
+
+                    T m_hat = m[i][j] / m_correction;
+                    T v_hat = v[i][j] / v_correction;
+
+                    layer->_weights[i][j] -= learning_rate * m_hat / (std::sqrt(v_hat) + _epsilon);
+                }
+            }
         }
     }
 
@@ -280,46 +296,6 @@ public:
         this->_activation_func.activation(this->_neurons);
     }
 
-    void backward(const std::vector<T>& inputs, T learningRate) override
-    {
-        for (size_t i = 0; i < this->_neurons.size(); ++i)
-        {
-            for (size_t j = 0; j < inputs.size(); ++j)
-                this->_weights[i][j] -= learningRate * this->_errors[i] * inputs[j];
-            this->_weights[i].back() -= learningRate * this->_errors[i]; // Update bias
-        }
-    }
-
-    void backward(const std::vector<T>& inputs, T learningRate,
-                  std::vector<std::vector<T>>& m, std::vector<std::vector<T>>& v,
-                  size_t t, T beta1, T beta2, T epsilon) override
-    {
-        for (size_t i = 0; i < this->_neurons.size(); ++i)
-        {
-            for (size_t j = 0; j < inputs.size(); ++j)
-            {
-                T g = this->_errors[i] * inputs[j];
-                m[i][j] = beta1 * m[i][j] + (1 - beta1) * g;
-                v[i][j] = beta2 * v[i][j] + (1 - beta2) * g * g;
-
-                T m_hat = m[i][j] / (1 - std::pow(beta1, t));
-                T v_hat = v[i][j] / (1 - std::pow(beta2, t));
-
-                this->_weights[i][j] -= learningRate * m_hat / (std::sqrt(v_hat) + epsilon);
-            }
-
-            // Bias term
-            T g = this->_errors[i];
-            m[i].back() = beta1 * m[i].back() + (1 - beta1) * g;
-            v[i].back() = beta2 * v[i].back() + (1 - beta2) * g * g;
-
-            T m_hat = m[i].back() / (1 - std::pow(beta1, t));
-            T v_hat = v[i].back() / (1 - std::pow(beta2, t));
-
-            this->_weights[i].back() -= learningRate * m_hat / (std::sqrt(v_hat) + epsilon);
-        }
-    }
-
     std::vector<T> calculate_errors(const std::vector<T>& output_gradient) override
     {
         this->_errors = output_gradient;
@@ -333,6 +309,16 @@ public:
                 input_gradient[i] += this->_errors[j] * this->_weights[j][i];
         }
         return input_gradient;
+    }
+
+    void calculate_weight_gradients() override
+    {
+        for (size_t i = 0; i < this->_neurons.size(); ++i)
+        {
+            for (size_t j = 0; j < this->_inputs.size(); ++j)
+                this->_weight_gradients[i][j] = this->_errors[i] * this->_inputs[j];
+            this->_weight_gradients[i].back() = this->_errors[i]; // Bias, its input is always 1
+        }
     }
 };
 
@@ -366,7 +352,7 @@ public:
 
     void backpropagate(const std::vector<T>& inputs, const std::vector<T>& targets)
     {
-        calculate_errors(targets);
+        calculate_gradients(targets);
 
         // Update weights using the optimizer
         _optimizer->update_weights(_layers, _learning_rate);
@@ -374,42 +360,30 @@ public:
 
     // Compares the gradients from backpropagation with gradients measured by nudging each weight and
     // watching the loss. Returns the worst relative error, which should be tiny (use T = double).
-    // The backpropagation gradients are recovered from a real SGD step with a learning rate of 1, so
-    // this tests the weight update as well as the error calculation. The weights are left unchanged.
+    // The weights are left unchanged.
     T check_gradients(const std::vector<T>& inputs, const std::vector<T>& targets, T nudge = T(1e-6))
     {
-        std::vector<std::vector<std::vector<T>>> original;
-        for (auto& layer : _layers)
-            original.push_back(layer->_weights);
-
         forward(inputs);
-        calculate_errors(targets);
-        sgd_optimizer<T>().update_weights(_layers, T(1));
-
-        std::vector<std::vector<std::vector<T>>> stepped;
-        for (size_t l = 0; l < _layers.size(); ++l)
-        {
-            stepped.push_back(_layers[l]->_weights);
-            _layers[l]->_weights = original[l];
-        }
+        calculate_gradients(targets);
 
         T worst = 0;
-        for (size_t l = 0; l < _layers.size(); ++l)
+        for (auto& layer : _layers)
         {
-            for (size_t i = 0; i < original[l].size(); ++i)
+            for (size_t i = 0; i < layer->_weights.size(); ++i)
             {
-                for (size_t j = 0; j < original[l][i].size(); ++j)
+                for (size_t j = 0; j < layer->_weights[i].size(); ++j)
                 {
-                    T& weight = _layers[l]->_weights[i][j];
+                    T& weight = layer->_weights[i][j];
+                    const T original = weight;
 
-                    weight = original[l][i][j] + nudge;
+                    weight = original + nudge;
                     T loss_up = compute_loss(forward(inputs), targets);
-                    weight = original[l][i][j] - nudge;
+                    weight = original - nudge;
                     T loss_down = compute_loss(forward(inputs), targets);
-                    weight = original[l][i][j];
+                    weight = original;
 
                     T measured = (loss_up - loss_down) / (2 * nudge);
-                    T backprop = original[l][i][j] - stepped[l][i][j];
+                    T backprop = layer->_weight_gradients[i][j];
 
                     // The floor keeps rounding noise in near-zero gradients from looking like a big error
                     T scale = std::max(std::abs(measured) + std::abs(backprop), T(1e-3));
@@ -422,12 +396,15 @@ public:
     }
 
 private:
-    void calculate_errors(const std::vector<T>& targets)
+    void calculate_gradients(const std::vector<T>& targets)
     {
         // Start with the gradient of the loss, then let each layer pass it back to the one before it
         std::vector<T> gradient = _loss_function.derivative(_layers.back()->_neurons, targets);
         for (size_t i = _layers.size(); i-- > 0;)
+        {
             gradient = _layers[i]->calculate_errors(gradient);
+            _layers[i]->calculate_weight_gradients();
+        }
     }
 
     float _learning_rate;
