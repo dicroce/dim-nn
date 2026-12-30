@@ -10,7 +10,8 @@
 // A: Anything else.
 //
 // Q: Will it ever be good for anything else?
-// A: Probably not. If I ever learn enough about them I would like to implement a convolutional layer.
+// A: This used to say "Probably not. If I ever learn enough about them I would like to implement a
+//    convolutional layer." Well, it has one now, and it recognizes photos. Sometimes.
 //
 // Q: What is implemented?
 // A: relu, leaky-relu, softmax, dense, convolutional and max pooling layers, adam & regular gradient descent.
