@@ -191,6 +191,12 @@ public:
     virtual ~layer() = default;
 
     virtual void forward(const std::vector<T>& inputs) = 0;
+
+    // Takes the gradient of the loss with respect to this layer's outputs and stores what backward()
+    // needs in _errors. Returns the gradient with respect to this layer's inputs, which are the outputs
+    // of the layer before it. This way no layer needs to know what kind of layer its neighbors are.
+    virtual std::vector<T> calculate_errors(const std::vector<T>& output_gradient) = 0;
+
     virtual void backward(const std::vector<T>& inputs, T learningRate) = 0;
     virtual void backward(const std::vector<T>& inputs, T learningRate,
                           std::vector<std::vector<T>>& m, std::vector<std::vector<T>>& v,
@@ -314,22 +320,19 @@ public:
         }
     }
 
-    // loss_gradient is the gradient of the loss with respect to this layer's outputs
-    void calculate_output_errors(const std::vector<T>& loss_gradient)
+    std::vector<T> calculate_errors(const std::vector<T>& output_gradient) override
     {
-        this->_errors = loss_gradient;
+        this->_errors = output_gradient;
         this->_activation_func.derivative(this->_unactivated_neurons, this->_neurons, this->_errors);
-    }
 
-    void calculate_hidden_errors(const std::vector<T>& next_layer_errors, const std::vector<std::vector<T>>& next_layer_weights)
-    {
-        for (size_t i = 0; i < this->_neurons.size(); ++i)
+        // Each input feeds every neuron, so its gradient is the sum of their errors times its weights
+        std::vector<T> input_gradient(this->_inputs.size(), T(0));
+        for (size_t i = 0; i < input_gradient.size(); ++i)
         {
-            this->_errors[i] = 0;
-            for (size_t j = 0; j < next_layer_errors.size(); ++j)
-                this->_errors[i] += next_layer_errors[j] * next_layer_weights[j][i];
+            for (size_t j = 0; j < this->_errors.size(); ++j)
+                input_gradient[i] += this->_errors[j] * this->_weights[j][i];
         }
-        this->_activation_func.derivative(this->_unactivated_neurons, this->_neurons, this->_errors);
+        return input_gradient;
     }
 };
 
@@ -421,18 +424,10 @@ public:
 private:
     void calculate_errors(const std::vector<T>& targets)
     {
-        // Calculate errors for output layer
-        auto output_layer = std::dynamic_pointer_cast<dense_layer<T>>(_layers.back());
-        output_layer->calculate_output_errors(_loss_function.derivative(output_layer->_neurons, targets));
-
-        // Calculate errors for hidden layers
-        for (long i = _layers.size() - 2; i >= 0; --i)
-        {
-            auto layer = std::dynamic_pointer_cast<dense_layer<T>>(_layers[i]);
-            auto next_layer = std::dynamic_pointer_cast<dense_layer<T>>(_layers[i + 1]);
-
-            layer->calculate_hidden_errors(next_layer->_errors, next_layer->_weights);
-        }
+        // Start with the gradient of the loss, then let each layer pass it back to the one before it
+        std::vector<T> gradient = _loss_function.derivative(_layers.back()->_neurons, targets);
+        for (size_t i = _layers.size(); i-- > 0;)
+            gradient = _layers[i]->calculate_errors(gradient);
     }
 
     float _learning_rate;
